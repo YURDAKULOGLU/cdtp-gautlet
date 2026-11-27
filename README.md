@@ -6,7 +6,7 @@ Alıcı komutu seri monitörde gösterir. DUR ve zaman aşımı, ilerideki robot
 
 ## Proje kayıtları
 
-- [Ekip yönetim planı](https://docs.google.com/document/d/1E4wvHKVsVSFU1ZWPKRkEIl53qownaEJ5/edit) beş komut, ≤2 saniye doğru tepki, paket sırası ve zaman aşımını tanımlar. Eldiven ve jest işi BME + EHM, kablosuz arayüz EHM iş paketinde.
+- [YTÜ teknik şartnamesi v14](docs/references/YTU_EEF_CDTP_Ev_Ici_Ilac_Tasima_Denge_Robotu_TR_v14.pdf) (§5.1 ve Ö2), robotun eldiven komutlarına en çok 2 saniyede tepki vermesini ve dört yön denemesinin her birinin eldivenden verilen DUR komutuyla tamamlanmasını ister.
 
 ## Tek ESP32 ile PC simülasyonu
 
