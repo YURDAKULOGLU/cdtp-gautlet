@@ -1,0 +1,16 @@
+**/build/
+/outputs/
+**/.pio/
+**/.venv/
+**/__pycache__/
+*.exe
+*.obj
+*.o
+*.elf
+*.bin
+*.map
+.env
+.env.*
+~$*
+Thumbs.db
+.DS_Store
