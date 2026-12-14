@@ -1,6 +1,9 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <share.h>
+
+#include <cstdio>
 
 #include <algorithm>
 #include <array>
@@ -39,14 +42,10 @@ struct Robot {
     double y = 330;
     double heading = 0;
 
-    void advance(Direction direction, double dt) {
-        switch (direction) {
-            case Direction::Left: heading -= 2.0 * dt; break;
-            case Direction::Right: heading += 2.0 * dt; break;
-            case Direction::Forward: move(115 * dt); break;
-            case Direction::Backward: move(-115 * dt); break;
-            case Direction::Stop: break;
-        }
+    // speed and turn are -100..100. Both at once drive an arc.
+    void advance(int speed, int turn, double dt) {
+        heading += 2.0 * (turn / 100.0) * dt;
+        move(115 * (speed / 100.0) * dt);
         heading = std::remainder(heading, 6.283185307179586);
     }
 
@@ -73,13 +72,59 @@ struct App {
     Robot robot;
     uint64_t lastTick = 0;
     const wchar_t* notice = nullptr;
+    // Session log: every serial line and button press, with PC milliseconds.
+    FILE* log = nullptr;
+    std::string logLine;
+    std::wstring logPath;
 
     bool connected() const { return serial != INVALID_HANDLE_VALUE; }
+
+    void openLog(const wchar_t* portName) {
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring folder(exe);
+        folder = folder.substr(0, folder.find_last_of(L"\\/") + 1) + L"logs";
+        CreateDirectoryW(folder.c_str(), nullptr);
+        SYSTEMTIME t{};
+        GetLocalTime(&t);
+        wchar_t name[64]{};
+        swprintf_s(name, L"\\cdtp-%04u%02u%02u-%02u%02u%02u.csv", t.wYear, t.wMonth, t.wDay,
+                   t.wHour, t.wMinute, t.wSecond);
+        logPath = folder + name;
+        // Shared, so the log can be read while the panel is running.
+        log = _wfsopen(logPath.c_str(), L"wb", _SH_DENYNO);
+        if (!log) return;
+        fprintf(log, "pc_ms,line\n");
+        fprintf(log, "%llu,# connect %ls\n", GetTickCount64(), portName);
+    }
+
+    void logEvent(const char* text) {
+        if (log) fprintf(log, "%llu,# %s\n", GetTickCount64(), text);
+    }
+
+    void logBytes(std::string_view bytes, uint64_t now) {
+        if (!log) return;
+        for (const char byte : bytes) {
+            if (byte == '\n') {
+                if (!logLine.empty() && logLine.back() == '\r') logLine.pop_back();
+                fprintf(log, "%llu,%s\n", now, logLine.c_str());
+                logLine.clear();
+            } else if (logLine.size() < 200) {
+                logLine.push_back(byte);
+            }
+        }
+    }
 
     void disconnect(const wchar_t* reason = nullptr) {
         if (connected()) {
             CloseHandle(serial);
             serial = INVALID_HANDLE_VALUE;
+        }
+        if (log) {
+            logEvent("disconnect");
+            fclose(log);
+            log = nullptr;
+            logLine.clear();
         }
         stream.disconnect();
         notice = reason;
@@ -155,6 +200,7 @@ struct App {
             return;
         }
         stream.connect(GetTickCount64());
+        openLog(name);
         notice = nullptr;
         SetWindowTextW(connectButton, L"Ba\u011Flant\u0131y\u0131 kes");
         EnableWindow(calibrateButton, TRUE);
@@ -164,6 +210,8 @@ struct App {
 
     bool send(char commandByte) {
         if (!connected()) return false;
+        const char event[] = {'s', 'e', 'n', 'd', ' ', commandByte, 0};
+        logEvent(event);
         DWORD written = 0;
         if (!WriteFile(serial, &commandByte, 1, &written, nullptr) || written != 1) {
             disconnect(L"Komut g\u00F6nderilemedi");
@@ -193,6 +241,8 @@ struct App {
         const bool supported = stream.teachingAvailable;
         const auto status = stream.teachingStatus;
         const auto step = stream.teachingStep;
+        logBytes(std::string_view(data.data(), read), now);
+        if (log) fflush(log);
         stream.feed(std::string_view(data.data(), read), now);
         if (supported != stream.teachingAvailable || status != stream.teachingStatus || step != stream.teachingStep) {
             teachingControls();
@@ -221,6 +271,18 @@ const wchar_t* command(Direction direction) {
         case Direction::Stop: return L"DUR";
     }
     return L"DUR";
+}
+
+// "İLERİ · SAĞ" for a diagonal, a single word otherwise.
+std::wstring driveLabel(int speed, int turn) {
+    if (speed == 0 && turn == 0) return L"DUR";
+    std::wstring text;
+    if (speed != 0) text = command(speed > 0 ? Direction::Forward : Direction::Backward);
+    if (turn != 0) {
+        if (!text.empty()) text += L" \u00B7 ";
+        text += command(turn > 0 ? Direction::Right : Direction::Left);
+    }
+    return text;
 }
 
 const wchar_t* connectionStatus(const App& app) {
@@ -290,14 +352,15 @@ void draw(HDC dc, const App& app) {
     std::wstring guide = L"USB seri ba\u011Flant\u0131 \u00B7 Tek ESP32";
     const auto& stream = app.stream;
     if (stream.teaching()) {
-        guide = std::to_wstring(stream.teachingStep + 1) + L"/5  " + command(cdtp::kTeachingOrder[stream.teachingStep]) + L"  \u00B7  ";
+        guide = std::to_wstring(stream.teachingStep + 1) + L"/" + std::to_wstring(cdtp::kTeachingSteps) + L"  "
+            + command(cdtp::kTeachingOrder[stream.teachingStep]) + L"  \u00B7  ";
         switch (stream.teachingStatus) {
             case TeachingStatus::Waiting:
                 guide += stream.teachingStep == 0 ? L"N\u00F6tr duru\u015Fta sabit tut, sonra kaydet."
-                    : L"N\u00F6trden bu y\u00F6ne e\u011Fil, sabit tut ve kaydet.";
+                    : L"N\u00F6trden bu y\u00F6ne rahat\u00E7a e\u011Fil, sabit tut ve kaydet.";
                 break;
             case TeachingStatus::Capturing: guide += L"\u00D6l\u00E7\u00FCm al\u0131n\u0131yor. Elini sabit tut."; break;
-            case TeachingStatus::RetryPose: guide += L"Hareket k\u00FC\u00E7\u00FCk veya benzer. Daha belirgin bir e\u011Fim dene."; break;
+            case TeachingStatus::RetryPose: guide += L"E\u011Fim 12\u00B0'den az veya \u0130LER\u0130'ye \u00E7ok yak\u0131n. Tekrar dene."; break;
             case TeachingStatus::RetryStill: guide += L"Sabit duru\u015F bulunamad\u0131. Elini sabit tutup tekrar kaydet."; break;
             case TeachingStatus::RetryImu: guide += L"Sens\u00F6r yan\u0131t vermedi. Ba\u011Flant\u0131y\u0131 kontrol edip tekrar kaydet."; break;
             case TeachingStatus::RetrySave: guide += L"Kart kaydedemedi. Son hareketi tekrar kaydet."; break;
@@ -305,6 +368,8 @@ void draw(HDC dc, const App& app) {
         }
     } else if (stream.teachingStatus == TeachingStatus::Done) {
         guide = L"Y\u00F6nler karta kaydedildi. N\u00F6tre d\u00F6n, sonra hareketleri dene.";
+    } else if (!app.logPath.empty() && app.connected()) {
+        guide = L"Log: " + app.logPath;
     }
     label(dc, {29, 63, 768, 88}, guide.c_str(), 17, kMuted);
     fill(dc, {28, 151, 515, 500}, kBoard);
@@ -319,7 +384,8 @@ void draw(HDC dc, const App& app) {
 
     fill(dc, {532, 151, 772, 500}, RGB(255, 255, 255));
     label(dc, {551, 169, 760, 197}, L"Eldiven komutu", 16, kMuted);
-    label(dc, {549, 200, 755, 254}, command(app.stream.direction), 43, kInk, FW_BOLD);
+    const std::wstring drive = driveLabel(app.stream.speed, app.stream.turn);
+    label(dc, {549, 200, 755, 254}, drive.c_str(), drive.size() > 6 ? 27 : 43, kInk, FW_BOLD);
     fill(dc, {550, 264, 753, 265}, RGB(218, 227, 237));
     label(dc, {551, 279, 752, 301}, L"Pitch \u00B7 \u00D6n / arka", 15, kMuted);
     label(dc, {551, 357, 752, 379}, L"Roll \u00B7 Yan", 15, kMuted);
@@ -332,6 +398,9 @@ void draw(HDC dc, const App& app) {
     }
     label(dc, {550, 306, 754, 342}, pitch, 28, kInk, FW_SEMIBOLD);
     label(dc, {550, 384, 754, 420}, roll, 28, kInk, FW_SEMIBOLD);
+    wchar_t amounts[64]{};
+    swprintf_s(amounts, L"H\u0131z %+d%%  \u00B7  D\u00F6n\u00FC\u015F %+d%%", app.stream.speed, app.stream.turn);
+    label(dc, {551, 424, 762, 448}, amounts, 15, kInk, FW_SEMIBOLD);
     label(dc, {551, 454, 762, 482}, connectionStatus(app), 15,
           app.stream.status == Status::Ready ? RGB(9, 116, 99) : kMuted, FW_SEMIBOLD);
 }
@@ -383,7 +452,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             const auto now = GetTickCount64();
             app->poll(now);
             const double dt = static_cast<double>(std::min<uint64_t>(now - app->lastTick, 50)) / 1000.0;
-            app->robot.advance(app->stream.direction, dt);
+            app->robot.advance(app->stream.speed, app->stream.turn, dt);
             app->lastTick = now;
             InvalidateRect(window, nullptr, FALSE);
             return 0;
@@ -420,7 +489,7 @@ int selfTest() {
     usb_sim::Stream stream;
     Robot robot;
     stream.connect(0);
-    stream.feed("CDTP1,1,1,3.50,-8.75,0\r", 10);
+    stream.feed("CDTP2,1,1,3.50,-8.75,0,0,0\r", 10);
     if (stream.status != Status::Waiting) return 10;
     stream.feed("\n", 11);
     if (stream.status != Status::Uncalibrated || stream.direction != Direction::Stop
@@ -429,42 +498,69 @@ int selfTest() {
     if (!stream.teachingAvailable || !stream.teaching() || stream.teachingStep != 0) return 12;
     stream.feed("2\n", 11);
     if (stream.teachingStatus != TeachingStatus::Capturing || stream.teachingStep != 1) return 13;
-    stream.feed("CDTPCAL,5,2\n", 11);
+    stream.feed("CDTPCAL,3,2\n", 11);
     if (stream.teachingStep != 1 || stream.status != Status::Uncalibrated) return 14;
-    stream.feed("CDTPCAL,5,7\n", 11);
+    stream.feed("CDTPCAL,3,7\n", 11);
     if (stream.teaching() || stream.teachingStatus != TeachingStatus::Done) return 15;
-    for (unsigned i = 0; i < 5; ++i) {
-        const std::string frame = "CDTP1," + std::to_string(i + 2) + ",2,25.00,-1.00," + std::to_string(i) + "\r\n";
+
+    // speed, turn and the dominant command they imply.
+    struct Case { int speed; int turn; Direction direction; };
+    const Case cases[] = {{0, 0, Direction::Stop}, {60, 0, Direction::Forward},
+                          {-60, 0, Direction::Backward}, {0, -50, Direction::Left},
+                          {0, 50, Direction::Right}, {60, 40, Direction::Forward}};
+    uint32_t sequence = 2;
+    for (int i = 0; i < 6; ++i) {
+        const Case& c = cases[i];
+        const std::string frame = "CDTP2," + std::to_string(sequence++) + ",2,25.00,-1.00,"
+            + std::to_string(static_cast<int>(c.direction)) + "," + std::to_string(c.speed) + ","
+            + std::to_string(c.turn) + "\r\n";
         stream.feed(frame, 12 + i);
-        if (stream.status != Status::Ready || stream.direction != static_cast<Direction>(i)) return 20 + static_cast<int>(i);
+        if (stream.status != Status::Ready || stream.direction != c.direction
+            || stream.speed != c.speed || stream.turn != c.turn) return 20 + i;
         const Robot before = robot;
-        robot.advance(stream.direction, 0.1);
-        if (i == 0 && (robot.x != before.x || robot.y != before.y || robot.heading != before.heading)) return 25;
-        if (i == 1 && !(robot.y < before.y)) return 26;
-        if (i == 2 && !(robot.y > before.y)) return 27;
-        if (i == 3 && !(robot.heading < before.heading && robot.x == before.x && robot.y == before.y)) return 28;
-        if (i == 4 && !(robot.heading > before.heading && robot.x == before.x && robot.y == before.y)) return 29;
+        robot.advance(stream.speed, stream.turn, 0.1);
+        const bool moved = robot.x != before.x || robot.y != before.y;
+        if (i == 0 && (moved || robot.heading != before.heading)) return 26;
+        if (i == 1 && !(robot.y < before.y && robot.heading == before.heading)) return 27;
+        if (i == 2 && !(robot.y > before.y && robot.heading == before.heading)) return 28;
+        if (i == 3 && !(robot.heading < before.heading && !moved)) return 29;
+        if (i == 4 && !(robot.heading > before.heading && !moved)) return 30;
+        if (i == 5 && !(moved && robot.heading > before.heading)) return 31;
     }
-    stream.feed("CDTP1,6,2,2,3,4\n", 19);
-    if (stream.status != Status::Invalid || stream.direction != Direction::Stop) return 30;
-    stream.feed("CDTP1,7,2,nan,0,1\n", 20);
-    if (stream.status != Status::Invalid || stream.direction != Direction::Stop) return 31;
+    if (driveLabel(60, 40) != L"\u0130LER\u0130 \u00B7 SA\u011E") return 32;
+    if (driveLabel(0, 0) != L"DUR") return 33;
+    if (driveLabel(-30, -20) != L"GER\u0130 \u00B7 SOL") return 34;
+
+    stream.feed("CDTP2,20,2,2,3,4,0,0\n", 19);  // Command 4 with no drive.
+    if (stream.status != Status::Invalid || stream.direction != Direction::Stop) return 40;
+    stream.feed("CDTP2,21,2,2,3,1,-50,0\n", 19);  // Forward command, backward speed.
+    if (stream.status != Status::Invalid || stream.speed != 0) return 41;
+    stream.feed("CDTP2,22,2,2,3,1,101,0\n", 19);  // Out of range.
+    if (stream.status != Status::Invalid || stream.speed != 0) return 42;
+    stream.feed("CDTP2,23,2,nan,0,1,50,0\n", 20);
+    if (stream.status != Status::Invalid || stream.direction != Direction::Stop) return 43;
     stream.feed(std::string(110, 'x') + "\n", 21);
-    if (stream.status != Status::Invalid || stream.direction != Direction::Stop) return 32;
-    stream.feed("CDTP1,8,0,0,0,0\n", 22);
-    if (stream.status != Status::Invalid || stream.direction != Direction::Stop) return 33;
-    stream.feed("CDTP1,9,2,20,0,1\n", 23);
+    if (stream.status != Status::Invalid || stream.direction != Direction::Stop) return 44;
+    stream.feed("CDTP2,24,0,0,0,0,0,0\n", 22);
+    if (stream.status != Status::Invalid || stream.direction != Direction::Stop) return 45;
+    stream.feed("CDTP2,25,3,20.00,0.00,1,50,0\n", 22);  // Held drive keeps moving.
+    if (stream.status != Status::Ready || stream.speed != 50) return 47;
+    stream.feed("CDTP2,25,3,0.00,0.00,0,0,0\n", 22);  // Nothing to hold: invalid.
+    if (stream.status != Status::Invalid || stream.speed != 0) return 48;
+    stream.feed("CDTP1,25,2,20,0,1\n", 22);  // Version 1 lines are no longer accepted.
+    if (stream.status != Status::Invalid) return 46;
+    stream.feed("CDTP2,26,2,20,0,1,50,0\n", 23);
     stream.feed("", 23 + usb_sim::Stream::kTimeoutMs);
-    if (stream.status != Status::Stale || stream.direction != Direction::Stop) return 34;
-    stream.feed("CDTP1,0,2,20,0,1\n", 400);
-    if (stream.direction != Direction::Forward) return 35;
+    if (stream.status != Status::Stale || stream.speed != 0 || stream.direction != Direction::Stop) return 50;
+    stream.feed("CDTP2,0,2,20,0,1,50,0\n", 400);
+    if (stream.direction != Direction::Forward || stream.speed != 50) return 51;
     stream.disconnect();
-    if (stream.status != Status::Disconnected || stream.direction != Direction::Stop) return 36;
-    stream.feed("CDTP1,0,2,20,0,1\n", 401);
-    if (stream.direction != Direction::Stop) return 37;
+    if (stream.status != Status::Disconnected || stream.speed != 0) return 52;
+    stream.feed("CDTP2,0,2,20,0,1,50,0\n", 401);
+    if (stream.speed != 0) return 53;
     stream.connect(405);
-    stream.feed("CDTP1,0,2,20,0,1\n", 406);
-    return stream.direction == Direction::Forward ? 0 : 38;
+    stream.feed("CDTP2,0,2,20,0,1,50,0\n", 406);
+    return stream.speed == 50 ? 0 : 54;
 }
 }  // namespace
 
@@ -491,6 +587,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
         return 2;
     }
     ShowWindow(window, show);
+    // "--port COM7" connects at start and calibrates neutral, so a bench session
+    // needs no clicks. Hold the glove neutral while the window opens.
+    constexpr wchar_t kPortArgument[] = L"--port ";
+    if (wcsncmp(args, kPortArgument, wcslen(kPortArgument)) == 0) {
+        const wchar_t* name = args + wcslen(kPortArgument);
+        const LRESULT index = SendMessageW(app.port, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
+                                           reinterpret_cast<LPARAM>(name));
+        if (index != CB_ERR) {
+            SendMessageW(app.port, CB_SETCURSEL, static_cast<WPARAM>(index), 0);
+            app.connect();
+            app.calibrate();
+        } else {
+            app.notice = L"Komut sat\u0131r\u0131ndaki port bulunamad\u0131";
+        }
+    }
     MSG message{};
     BOOL pending;
     while ((pending = GetMessageW(&message, nullptr, 0, 0)) > 0) {

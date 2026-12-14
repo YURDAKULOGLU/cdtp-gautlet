@@ -22,6 +22,8 @@ struct Sample {
     float pitch{};
     float roll{};
     unsigned command{};
+    int speed{};
+    int turn{};
 };
 
 template <typename T>
@@ -30,13 +32,14 @@ bool number(std::string_view field, T& output) {
     return result.ec == std::errc{} && result.ptr == field.data() + field.size();
 }
 
+// CDTP2,sequence,state,pitch,roll,command,speed,turn
 inline bool parse(std::string_view line, Sample& sample) {
-    constexpr std::string_view prefix = "CDTP1,";
+    constexpr std::string_view prefix = "CDTP2,";
     if (line.substr(0, prefix.size()) != prefix) {
         return false;
     }
     line.remove_prefix(prefix.size());
-    std::array<std::string_view, 5> fields{};
+    std::array<std::string_view, 7> fields{};
     for (std::size_t i = 0; i < fields.size() - 1; ++i) {
         const auto comma = line.find(',');
         if (comma == std::string_view::npos || comma == 0) {
@@ -48,11 +51,16 @@ inline bool parse(std::string_view line, Sample& sample) {
     fields.back() = line;
     return !line.empty()
         && number(fields[0], sample.sequence)
-        && number(fields[1], sample.state) && sample.state <= 2
+        && number(fields[1], sample.state) && sample.state <= 3
         && number(fields[2], sample.pitch) && std::isfinite(sample.pitch) && std::abs(sample.pitch) <= 180
         && number(fields[3], sample.roll) && std::isfinite(sample.roll) && std::abs(sample.roll) <= 180
-        && number(fields[4], sample.command) && sample.command <= static_cast<unsigned>(Direction::Right)
-        && (sample.state == 2 || sample.command == 0);
+        && number(fields[4], sample.command)
+        && number(fields[5], sample.speed)
+        && number(fields[6], sample.turn)
+        && sample.command <= static_cast<unsigned>(Direction::Right)
+        && cdtp::validDrive(static_cast<uint8_t>(sample.command), sample.speed, sample.turn)
+        && (sample.state >= 2 || sample.command == 0)
+        && (sample.state != 3 || sample.command != 0);  // Only a moving drive is held.
 }
 
 class Stream {
@@ -113,6 +121,8 @@ public:
 
     Status status = Status::Disconnected;
     Direction direction = Direction::Stop;
+    int speed = 0;  // -100..100, forward positive.
+    int turn = 0;   // -100..100, right positive.
     float pitch = 0;
     float roll = 0;
     bool teachingAvailable = false;
@@ -127,6 +137,8 @@ private:
     void clear(Status next) {
         status = next;
         direction = Direction::Stop;
+        speed = 0;
+        turn = 0;
         pitch = 0;
         roll = 0;
     }
@@ -160,10 +172,13 @@ private:
             clear(Status::Invalid);
             return;
         }
+        // State 3 repeats the last good drive across a rejected sample: still ready.
         status = sample.state == 1 ? Status::Uncalibrated : Status::Ready;
         pitch = sample.pitch;
         roll = sample.roll;
         direction = static_cast<Direction>(sample.command);
+        speed = sample.speed;
+        turn = sample.turn;
     }
 
     std::array<char, 96> buffer_{};

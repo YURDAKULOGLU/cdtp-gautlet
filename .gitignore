@@ -14,3 +14,6 @@
 ~$*
 Thumbs.db
 .DS_Store
+
+# Simulator session logs
+simulator/logs/

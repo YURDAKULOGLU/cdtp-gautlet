@@ -12,7 +12,7 @@ if errorlevel 1 (
 set "build=%TEMP%\cdtp-sim-%RANDOM%-%RANDOM%"
 mkdir "%build%" || exit /b 1
 pushd "%build%" || exit /b 1
-cl /nologo /EHsc /O2 /MT /W4 /WX /std:c++17 /DUNICODE /D_UNICODE /I"%~dp0..\src" "%~dp0simulator.cpp" /Fe:"%~dp0CDTP-Simulator.exe" /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib
+cl /nologo /EHsc /O2 /MT /W4 /WX /std:c++17 /DUNICODE /D_UNICODE /I"%~dp0..\src" "%~dp0simulator.cpp" "%~dp0..\src\gesture.cpp" /Fe:"%~dp0CDTP-Simulator.exe" /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib
 set "result=%errorlevel%"
 popd
 exit /b %result%

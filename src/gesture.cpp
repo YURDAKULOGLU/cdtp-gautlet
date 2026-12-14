@@ -1,9 +1,12 @@
 #include "gesture.h"
 
 #include <cmath>
+#include <cstdlib>
 
 namespace cdtp {
 namespace {
+
+constexpr float kMinimumAxisSine = 0.7071068f;  // Taught axes at least 45 degrees apart.
 
 float angular_offset(float angle, float neutral) {
     // Normalize each input first so subtracting two finite angles cannot overflow.
@@ -16,114 +19,95 @@ float angular_offset(float angle, float neutral) {
     return offset;
 }
 
-float signed_tilt(Direction direction, float pitch, float roll) {
-    switch (direction) {
-        case Direction::Forward:  return pitch;
-        case Direction::Backward: return -pitch;
-        case Direction::Left:     return -roll;
-        case Direction::Right:    return roll;
-        case Direction::Stop:     return 0.0f;
-    }
-    return 0.0f;
+bool unit(Tilt tilt, Tilt& out) {
+    const float length = std::hypot(tilt.pitch, tilt.roll);
+    if (!std::isfinite(length) || length < kMinimumTaughtTilt) return false;
+    out = {tilt.pitch / length, tilt.roll / length};
+    return true;
+}
+
+// Maps degrees already past the deadzone to 0..100, reaching 100 at span.
+int8_t scale(float degrees, float span) {
+    const float fraction = std::fmin(std::fabs(degrees) / span, 1.0f);
+    const int value = static_cast<int>(std::lround(fraction * 100.0f));
+    return static_cast<int8_t>(degrees > 0.0f ? value : -value);
 }
 
 }  // namespace
 
-bool DirectionMap::add(Direction direction, Tilt offset) {
-    const unsigned index = static_cast<unsigned>(direction) - 1;
-    const float length = std::hypot(offset.pitch, offset.roll);
-    if (index >= units_.size() || !std::isfinite(length) || length < 22.0f ||
-        std::abs(offset.pitch) > 180.0f || std::abs(offset.roll) > 180.0f) {
-        return false;
-    }
-    const Tilt unit{offset.pitch / length, offset.roll / length};
-    for (unsigned i = 0; i < units_.size(); ++i) {
-        if (i != index && units_[i].pitch * unit.pitch + units_[i].roll * unit.roll > 0.7071068f) {
-            return false;
-        }
-    }
-    units_[index] = unit;
-    return true;
-}
+TiltDriver::TiltDriver(DriveLimits limits) : limits_(limits) {}
 
-bool DirectionMap::complete() const {
-    for (const Tilt unit : units_) {
-        if (unit.pitch == 0.0f && unit.roll == 0.0f) return false;
-    }
-    return true;
-}
-
-float DirectionMap::projection(Direction direction, Tilt offset) const {
-    const unsigned index = static_cast<unsigned>(direction) - 1;
-    if (index >= units_.size()) return 0.0f;
-    return units_[index].pitch * offset.pitch + units_[index].roll * offset.roll;
-}
-
-GestureClassifier::GestureClassifier(float enter_degrees, float exit_degrees)
-    : enter_degrees_(enter_degrees), exit_degrees_(exit_degrees) {}
-
-bool GestureClassifier::calibrate(float pitch, float roll) {
-    direction_ = Direction::Stop;
-    calibrated_ = std::isfinite(pitch) && std::isfinite(roll)
-        && exit_degrees_ > 0.0f
-        && exit_degrees_ < enter_degrees_
-        && enter_degrees_ <= 180.0f;
+bool TiltDriver::calibrate(float pitch, float roll) {
+    const bool limits_valid = limits_.deadzone > 0.0f && limits_.forward > limits_.deadzone &&
+                              limits_.backward > limits_.deadzone && limits_.turn > limits_.deadzone &&
+                              limits_.forward <= 180.0f && limits_.backward <= 180.0f &&
+                              limits_.turn <= 180.0f;
+    calibrated_ = limits_valid && std::isfinite(pitch) && std::isfinite(roll);
     if (calibrated_) {
-        neutral_pitch_ = std::fmod(pitch, 360.0f);
-        neutral_roll_ = std::fmod(roll, 360.0f);
+        neutral_ = {std::fmod(pitch, 360.0f), std::fmod(roll, 360.0f)};
     }
     return calibrated_;
 }
 
-void GestureClassifier::setDirectionMap(const DirectionMap& mapping) {
-    directionMap_ = mapping;
-    hasDirectionMap_ = mapping.complete();
-    resetDirection();
+bool TiltDriver::setAxes(Tilt forward, Tilt right) {
+    Tilt f{};
+    Tilt r{};
+    if (!unit(forward, f) || !unit(right, r)) return false;
+    const float sine = f.pitch * r.roll - f.roll * r.pitch;
+    if (std::fabs(sine) < kMinimumAxisSine) return false;
+    forward_ = f;
+    right_ = r;
+    return true;
 }
 
-bool GestureClassifier::isNeutral(float pitch, float roll) const {
-    return calibrated_ && std::hypot(angular_offset(pitch, neutral_pitch_),
-                                     angular_offset(roll, neutral_roll_)) < exit_degrees_;
+void TiltDriver::resetAxes() {
+    forward_ = {1.0f, 0.0f};
+    right_ = {0.0f, 1.0f};
 }
 
-Direction GestureClassifier::update(float pitch, float roll) {
-    if (!calibrated_ || !std::isfinite(pitch) || !std::isfinite(roll)) {
-        direction_ = Direction::Stop;
-        return direction_;
-    }
+Tilt TiltDriver::offset(float pitch, float roll) const {
+    return {angular_offset(pitch, neutral_.pitch), angular_offset(roll, neutral_.roll)};
+}
 
-    const float pitch_offset = angular_offset(pitch, neutral_pitch_);
-    const float roll_offset = angular_offset(roll, neutral_roll_);
-    if (hasDirectionMap_) {
-        const Tilt offset{pitch_offset, roll_offset};
-        if (directionMap_.projection(direction_, offset) >= exit_degrees_) return direction_;
-        direction_ = Direction::Stop;
-        float best = 0.0f;
-        const float minProjection = std::fmax(enter_degrees_, 0.7071068f * std::hypot(pitch_offset, roll_offset));
-        for (unsigned i = 1; i <= static_cast<unsigned>(Direction::Right); ++i) {
-            const auto candidate = static_cast<Direction>(i);
-            const float projection = directionMap_.projection(candidate, offset);
-            if (projection >= minProjection && projection > best) {
-                best = projection;
-                direction_ = candidate;
-            }
-        }
-        return direction_;
-    }
-    if (signed_tilt(direction_, pitch_offset, roll_offset) >= exit_degrees_) {
-        return direction_;
-    }
+bool TiltDriver::components(Tilt o, float& along_forward, float& along_right) const {
+    // Solve o = a * forward + b * right. The axes need not be perpendicular.
+    const float det = forward_.pitch * right_.roll - forward_.roll * right_.pitch;
+    if (std::fabs(det) < 1e-3f) return false;
+    along_forward = (o.pitch * right_.roll - o.roll * right_.pitch) / det;
+    along_right = (forward_.pitch * o.roll - forward_.roll * o.pitch) / det;
+    return std::isfinite(along_forward) && std::isfinite(along_right);
+}
 
-    const float pitch_magnitude = std::abs(pitch_offset);
-    const float roll_magnitude = std::abs(roll_offset);
-    direction_ = Direction::Stop;
-    // Start on the dominant axis. Pitch wins an exact tie.
-    if (pitch_magnitude >= roll_magnitude && pitch_magnitude >= enter_degrees_) {
-        direction_ = pitch_offset > 0.0f ? Direction::Forward : Direction::Backward;
-    } else if (roll_magnitude >= enter_degrees_) {
-        direction_ = roll_offset > 0.0f ? Direction::Right : Direction::Left;
+Drive TiltDriver::update(float pitch, float roll) const {
+    float a = 0.0f;
+    float b = 0.0f;
+    if (!calibrated_ || !std::isfinite(pitch) || !std::isfinite(roll) ||
+        !components(offset(pitch, roll), a, b)) {
+        return {0, 0};
     }
-    return direction_;
+    // Circular deadzone: the tilt vector is shortened by the deadzone radius, so
+    // speed and turn both start from zero together in every direction. A deadzone
+    // per axis would make diagonals snap in.
+    const float radius = std::hypot(a, b);
+    if (radius <= limits_.deadzone) return {0, 0};
+    const float keep = (radius - limits_.deadzone) / radius;
+    a *= keep;
+    b *= keep;
+    return {scale(a, (a >= 0.0f ? limits_.forward : limits_.backward) - limits_.deadzone),
+            scale(b, limits_.turn - limits_.deadzone)};
+}
+
+bool TiltDriver::isNeutral(float pitch, float roll) const {
+    const Drive drive = update(pitch, roll);
+    return calibrated_ && drive.speed == 0 && drive.turn == 0;
+}
+
+Direction TiltDriver::dominant(Drive drive) {
+    if (drive.speed == 0 && drive.turn == 0) return Direction::Stop;
+    if (std::abs(drive.speed) >= std::abs(drive.turn)) {
+        return drive.speed > 0 ? Direction::Forward : Direction::Backward;
+    }
+    return drive.turn > 0 ? Direction::Right : Direction::Left;
 }
 
 }  // namespace cdtp
